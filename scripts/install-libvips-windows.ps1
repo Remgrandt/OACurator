@@ -85,7 +85,8 @@ if ($actualHash -ne $expectedHash) {
 }
 Write-Host "Verified $assetName SHA-256 $actualHash."
 
-Expand-Archive -LiteralPath $zipPath -DestinationPath $extractPath -Force
+Add-Type -AssemblyName System.IO.Compression.FileSystem
+[System.IO.Compression.ZipFile]::ExtractToDirectory($zipPath, $extractPath)
 $vipsRoot = Get-ChildItem -LiteralPath $extractPath -Directory |
   Where-Object { $_.Name -like "vips-dev-*" } |
   Select-Object -First 1
