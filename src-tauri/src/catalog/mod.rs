@@ -1270,6 +1270,27 @@ impl Catalog {
         raremarq_gallery_id: Option<&str>,
         snikt_gallery_inherits_collection: bool,
     ) -> Result<GallerySummary> {
+        let gallery = self.create_gallery_session_only(
+            name,
+            manifest_path,
+            caf_gallery_room_id,
+            raremarq_gallery_id,
+            snikt_gallery_inherits_collection,
+        )?;
+        self.rewrite_gallery_manifest(gallery.id)?;
+        self.set_setting("active_workspace_mode", "loose")?;
+        self.set_setting("active_gallery_id", &gallery.id.to_string())?;
+        Ok(gallery)
+    }
+
+    fn create_gallery_session_only(
+        &self,
+        name: &str,
+        manifest_path: &Path,
+        caf_gallery_room_id: Option<&str>,
+        raremarq_gallery_id: Option<&str>,
+        snikt_gallery_inherits_collection: bool,
+    ) -> Result<GallerySummary> {
         let now = Utc::now().to_rfc3339();
         let stable_id = stable_id("gallery");
         let name = normalized_name(name, "Untitled Gallery");
@@ -1303,11 +1324,7 @@ impl Catalog {
             )?;
             conn.last_insert_rowid()
         };
-        let gallery = self.gallery_summary(id)?;
-        self.rewrite_gallery_manifest(id)?;
-        self.set_setting("active_workspace_mode", "loose")?;
-        self.set_setting("active_gallery_id", &id.to_string())?;
-        Ok(gallery)
+        self.gallery_summary(id)
     }
 
     pub fn open_gallery(&self, manifest_path: &Path) -> Result<GallerySummary> {
@@ -1319,11 +1336,15 @@ impl Catalog {
     }
 
     pub fn link_gallery_to_collection(&self, collection_id: i64, gallery_id: i64) -> Result<()> {
+        self.link_and_activate_gallery(collection_id, gallery_id)?;
+        self.rewrite_collection_manifest(collection_id)
+    }
+
+    fn link_and_activate_gallery(&self, collection_id: i64, gallery_id: i64) -> Result<()> {
         self.link_gallery_to_collection_session_only(collection_id, gallery_id)?;
         self.set_setting("active_workspace_mode", "collection")?;
         self.set_setting("active_collection_id", &collection_id.to_string())?;
-        self.set_setting("active_gallery_id", &gallery_id.to_string())?;
-        self.rewrite_collection_manifest(collection_id)
+        self.set_setting("active_gallery_id", &gallery_id.to_string())
     }
 
     fn link_gallery_to_collection_session_only(
@@ -4025,7 +4046,7 @@ impl Catalog {
         write_json_manifest(&path, &manifest)
     }
 
-    fn collection_manifest_for_write(
+    pub(crate) fn collection_manifest_for_write(
         &self,
         collection_id: i64,
     ) -> Result<(PathBuf, CollectionManifest)> {
@@ -4078,7 +4099,10 @@ impl Catalog {
         write_json_manifest(&path, &manifest)
     }
 
-    fn gallery_manifest_for_write(&self, gallery_id: i64) -> Result<(PathBuf, GalleryManifest)> {
+    pub(crate) fn gallery_manifest_for_write(
+        &self,
+        gallery_id: i64,
+    ) -> Result<(PathBuf, GalleryManifest)> {
         let gallery = self.gallery_summary(gallery_id)?;
         let artworks = self.artworks_for_gallery(gallery_id)?;
         let manifest = GalleryManifest {
@@ -4425,8 +4449,18 @@ impl Catalog {
         provider: &str,
         value: &serde_json::Value,
     ) -> Result<()> {
-        let json = serde_json::to_string(value)?;
         let conn = self.lock()?;
+        Self::save_oaa_extension_block_locked(&conn, owner_kind, owner_id, provider, value)
+    }
+
+    fn save_oaa_extension_block_locked(
+        conn: &Connection,
+        owner_kind: &str,
+        owner_id: i64,
+        provider: &str,
+        value: &serde_json::Value,
+    ) -> Result<()> {
+        let json = serde_json::to_string(value)?;
         conn.execute(
             "INSERT INTO oaa_extension_block (owner_kind, owner_id, provider, json)
              VALUES (?1, ?2, ?3, ?4)
@@ -4443,6 +4477,14 @@ impl Catalog {
         owner_id: i64,
     ) -> Result<Vec<(String, serde_json::Value)>> {
         let conn = self.lock()?;
+        Self::oaa_extension_blocks_locked(&conn, owner_kind, owner_id)
+    }
+
+    fn oaa_extension_blocks_locked(
+        conn: &Connection,
+        owner_kind: &str,
+        owner_id: i64,
+    ) -> Result<Vec<(String, serde_json::Value)>> {
         let mut statement = conn.prepare(
             "SELECT provider, json
              FROM oaa_extension_block
@@ -4762,7 +4804,7 @@ impl Catalog {
         Ok(artwork_id)
     }
 
-    fn update_file_asset_image_role_session_only(
+    pub(crate) fn update_file_asset_image_role_session_only(
         &self,
         file_asset_id: i64,
         image_role: Option<&str>,
@@ -5221,94 +5263,10 @@ impl Catalog {
     }
 
     pub fn artwork_detail(&self, artwork_id: i64) -> Result<ArtworkDetail> {
-        let (detail, metadata_refreshed, manifest_path) = {
-            let conn = self.lock()?;
-            let mut detail = conn.query_row(
-                r#"
-                SELECT a.id, a.canonical_id, a.artwork_stable_id,
-                       caf.external_id, snikt.external_id, raremarq.external_id, a.title,
-                       a.description, a.for_sale_status,
-                       a.media_type_id, a.media, a.art_type_id, a.format,
-                       a.publication_status_id, a.active, a.illustration_exchange, a.ix_for_sale,
-                       a.source_folder, a.caf_csv_image_link, a.caf_csv_added_to_caf,
-                       a.snikt_csv_created_date,
-                       caf.url, snikt.url, raremarq.url, generic.url,
-                       pm.purchase_price, pm.estimated_value, pm.purchase_date, pm.provenance, pm.personal_notes
-                FROM artwork a
-                LEFT JOIN external_link caf ON caf.artwork_id = a.id AND caf.link_type = 'caf'
-                LEFT JOIN external_link snikt ON snikt.artwork_id = a.id AND snikt.link_type = 'snikt'
-                LEFT JOIN external_link raremarq ON raremarq.artwork_id = a.id AND raremarq.link_type = 'raremarq'
-                LEFT JOIN external_link generic ON generic.artwork_id = a.id AND generic.link_type = 'generic'
-                LEFT JOIN private_metadata pm ON pm.artwork_id = a.id
-                WHERE a.id = ?1
-                "#,
-                params![artwork_id],
-                |row| {
-                    let canonical_id: String = row.get(1)?;
-                    let stable_id: Option<String> = row.get(2)?;
-                    let caf_artwork_id: Option<String> = row.get(3)?;
-                    let snikt_artwork_id: Option<String> = row.get(4)?;
-                    let raremarq_artwork_id: Option<String> = row.get(5)?;
-                    let display_id = default_oac_display_id(&canonical_id, stable_id.as_deref());
-                    Ok(ArtworkDetail {
-                        id: row.get(0)?,
-                        canonical_id,
-                        display_id,
-                        caf_artwork_id,
-                        snikt_artwork_id,
-                        raremarq_artwork_id,
-                        title: row.get(6)?,
-                        description: row.get(7)?,
-                        for_sale_status: row.get(8)?,
-                        media_type_id: row.get(9)?,
-                        media: row.get(10)?,
-                        art_type_id: row.get(11)?,
-                        format: row.get(12)?,
-                        publication_status_id: row.get(13)?,
-                        active: row.get::<_, i64>(14)? == 1,
-                        illustration_exchange: row.get::<_, i64>(15)? == 1,
-                        ix_for_sale: row.get::<_, i64>(16)? == 1,
-                        source_folder: PathBuf::from(row.get::<_, String>(17)?),
-                        caf_csv_image_link: row.get(18)?,
-                        caf_csv_added_to_caf: row.get(19)?,
-                        snikt_csv_created_date: row.get(20)?,
-                        caf_url: row.get(21)?,
-                        snikt_url: row.get(22)?,
-                        raremarq_url: row.get(23)?,
-                        generic_url: row.get(24)?,
-                        snikt_metadata: SniktMetadata::default(),
-                        purchase_price: row.get(25)?,
-                        estimated_value: row.get(26)?,
-                        purchase_date: row.get(27)?,
-                        provenance: row.get(28)?,
-                        personal_notes: row.get(29)?,
-                        artist_credits: Vec::new(),
-                        file_assets: Vec::new(),
-                        derived_assets: Vec::new(),
-                        cache_warnings: Vec::new(),
-                    })
-                },
-            )?;
-
-            detail.artist_credits = self.artist_credits_locked(&conn, artwork_id)?;
-            detail.snikt_metadata = self.snikt_metadata_locked(&conn, artwork_id)?;
-            let (file_assets, metadata_refreshed) = self.file_assets_locked(&conn, artwork_id)?;
-            detail.file_assets = file_assets;
-            detail.derived_assets = self.derived_assets_locked(&conn, artwork_id)?;
-            let preference = artwork_id_label_preference_locked(&conn)?;
-            detail.display_id = display_id_for(
-                &detail.display_id,
-                detail.caf_artwork_id.as_deref(),
-                detail.snikt_artwork_id.as_deref(),
-                detail.raremarq_artwork_id.as_deref(),
-                preference,
-            );
-            let manifest_path = self.artwork_manifest_path_locked(&conn, artwork_id)?;
-            (detail, metadata_refreshed, manifest_path)
-        };
-
+        let conn = self.lock()?;
+        let (detail, metadata_refreshed) = self.artwork_detail_locked(&conn, artwork_id)?;
         if metadata_refreshed {
-            if let Some(manifest_path) = manifest_path {
+            if let Some(manifest_path) = self.artwork_manifest_path_locked(&conn, artwork_id)? {
                 let asset_folder = manifest_path
                     .parent()
                     .unwrap_or(&manifest_path)
@@ -5318,6 +5276,94 @@ impl Catalog {
             }
         }
         Ok(detail)
+    }
+
+    fn artwork_detail_locked(
+        &self,
+        conn: &Connection,
+        artwork_id: i64,
+    ) -> Result<(ArtworkDetail, bool)> {
+        let mut detail = conn.query_row(
+            r#"
+            SELECT a.id, a.canonical_id, a.artwork_stable_id,
+                   caf.external_id, snikt.external_id, raremarq.external_id, a.title,
+                   a.description, a.for_sale_status,
+                   a.media_type_id, a.media, a.art_type_id, a.format,
+                   a.publication_status_id, a.active, a.illustration_exchange, a.ix_for_sale,
+                   a.source_folder, a.caf_csv_image_link, a.caf_csv_added_to_caf,
+                   a.snikt_csv_created_date,
+                   caf.url, snikt.url, raremarq.url, generic.url,
+                   pm.purchase_price, pm.estimated_value, pm.purchase_date, pm.provenance, pm.personal_notes
+            FROM artwork a
+            LEFT JOIN external_link caf ON caf.artwork_id = a.id AND caf.link_type = 'caf'
+            LEFT JOIN external_link snikt ON snikt.artwork_id = a.id AND snikt.link_type = 'snikt'
+            LEFT JOIN external_link raremarq ON raremarq.artwork_id = a.id AND raremarq.link_type = 'raremarq'
+            LEFT JOIN external_link generic ON generic.artwork_id = a.id AND generic.link_type = 'generic'
+            LEFT JOIN private_metadata pm ON pm.artwork_id = a.id
+            WHERE a.id = ?1
+            "#,
+            params![artwork_id],
+            |row| {
+                let canonical_id: String = row.get(1)?;
+                let stable_id: Option<String> = row.get(2)?;
+                let caf_artwork_id: Option<String> = row.get(3)?;
+                let snikt_artwork_id: Option<String> = row.get(4)?;
+                let raremarq_artwork_id: Option<String> = row.get(5)?;
+                let display_id = default_oac_display_id(&canonical_id, stable_id.as_deref());
+                Ok(ArtworkDetail {
+                    id: row.get(0)?,
+                    canonical_id,
+                    display_id,
+                    caf_artwork_id,
+                    snikt_artwork_id,
+                    raremarq_artwork_id,
+                    title: row.get(6)?,
+                    description: row.get(7)?,
+                    for_sale_status: row.get(8)?,
+                    media_type_id: row.get(9)?,
+                    media: row.get(10)?,
+                    art_type_id: row.get(11)?,
+                    format: row.get(12)?,
+                    publication_status_id: row.get(13)?,
+                    active: row.get::<_, i64>(14)? == 1,
+                    illustration_exchange: row.get::<_, i64>(15)? == 1,
+                    ix_for_sale: row.get::<_, i64>(16)? == 1,
+                    source_folder: PathBuf::from(row.get::<_, String>(17)?),
+                    caf_csv_image_link: row.get(18)?,
+                    caf_csv_added_to_caf: row.get(19)?,
+                    snikt_csv_created_date: row.get(20)?,
+                    caf_url: row.get(21)?,
+                    snikt_url: row.get(22)?,
+                    raremarq_url: row.get(23)?,
+                    generic_url: row.get(24)?,
+                    snikt_metadata: SniktMetadata::default(),
+                    purchase_price: row.get(25)?,
+                    estimated_value: row.get(26)?,
+                    purchase_date: row.get(27)?,
+                    provenance: row.get(28)?,
+                    personal_notes: row.get(29)?,
+                    artist_credits: Vec::new(),
+                    file_assets: Vec::new(),
+                    derived_assets: Vec::new(),
+                    cache_warnings: Vec::new(),
+                })
+            },
+        )?;
+
+        detail.artist_credits = self.artist_credits_locked(conn, artwork_id)?;
+        detail.snikt_metadata = self.snikt_metadata_locked(conn, artwork_id)?;
+        let (file_assets, metadata_refreshed) = self.file_assets_locked(conn, artwork_id)?;
+        detail.file_assets = file_assets;
+        detail.derived_assets = self.derived_assets_locked(conn, artwork_id)?;
+        let preference = artwork_id_label_preference_locked(conn)?;
+        detail.display_id = display_id_for(
+            &detail.display_id,
+            detail.caf_artwork_id.as_deref(),
+            detail.snikt_artwork_id.as_deref(),
+            detail.raremarq_artwork_id.as_deref(),
+            preference,
+        );
+        Ok((detail, metadata_refreshed))
     }
 
     pub fn snikt_upload_prefill_url(&self, artwork_id: i64) -> Result<String> {
@@ -5430,18 +5476,17 @@ impl Catalog {
     }
 
     pub fn save_metadata(&self, update: MetadataUpdate) -> Result<()> {
-        self.save_metadata_with_manifest_rewrite(update, true, false)
+        self.save_metadata_with_manifest_rewrite(update, true)
     }
 
     fn save_metadata_session_only(&self, update: MetadataUpdate) -> Result<()> {
-        self.save_metadata_with_manifest_rewrite(update, false, false)
+        self.save_metadata_with_manifest_rewrite(update, false)
     }
 
     fn save_metadata_with_manifest_rewrite(
         &self,
         update: MetadataUpdate,
         rewrite_artwork_manifest: bool,
-        rewrite_gallery_manifests: bool,
     ) -> Result<()> {
         let now = Utc::now().to_rfc3339();
         let title = validate_title(&update.title)?;
@@ -5484,7 +5529,8 @@ impl Catalog {
         )?;
         let illustration_exchange = update.illustration_exchange || update.ix_for_sale;
         let artist_credits = validated_artist_credits(&update.artist_credits)?;
-        let conn = self.lock()?;
+        let mut connection = self.lock()?;
+        let conn = connection.savepoint()?;
         conn.execute(
             "UPDATE artwork SET
                title = ?1,
@@ -5638,11 +5684,10 @@ impl Catalog {
             save_snikt_metadata_locked(&conn, update.artwork_id, &snikt_metadata)?;
         }
         let artwork_id = update.artwork_id;
-        drop(conn);
         // Keep retained provider data in sync with explicit local edits, including cleared values.
         if let Some(serde_json::Value::Object(updated)) = updated_snikt {
             for (provider, mut block) in
-                self.oaa_extension_blocks("artwork_public_metadata", artwork_id)?
+                Self::oaa_extension_blocks_locked(&conn, "artwork_public_metadata", artwork_id)?
             {
                 if provider == "com.snikt" {
                     if let Some(object) = block.as_object_mut() {
@@ -5656,7 +5701,8 @@ impl Catalog {
                             .as_object_mut()
                             .expect("object")
                             .extend(updated.clone());
-                        self.save_oaa_extension_block(
+                        Self::save_oaa_extension_block_locked(
+                            &conn,
                             "artwork_public_metadata",
                             artwork_id,
                             &provider,
@@ -5666,14 +5712,15 @@ impl Catalog {
                 }
             }
         }
-        if rewrite_artwork_manifest && self.artwork_manifest_path(artwork_id)?.is_some() {
-            self.ensure_artwork_manifest(artwork_id)?;
+        // The Artwork manifest is authoritative. Commit the catalog edit only after it is written.
+        if rewrite_artwork_manifest
+            && self
+                .artwork_manifest_path_locked(&conn, artwork_id)?
+                .is_some()
+        {
+            ManifestProjector::new(self).write_metadata_locked(&conn, artwork_id)?;
         }
-        if rewrite_gallery_manifests {
-            for gallery in self.galleries_for_artwork(artwork_id)? {
-                self.rewrite_gallery_manifest(gallery.id)?;
-            }
-        }
+        conn.commit()?;
         Ok(())
     }
 

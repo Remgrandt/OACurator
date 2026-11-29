@@ -38,8 +38,24 @@ impl Catalog {
         self.artwork_summary(id)
     }
 
-    pub(crate) fn finish_oaa_import(&self, collection_id: i64) -> Result<()> {
-        self.rewrite_collection_manifest(collection_id)
+    pub(crate) fn create_oaa_gallery(
+        &self,
+        collection_id: i64,
+        name: &str,
+        path: &Path,
+    ) -> Result<GallerySummary> {
+        let gallery = self.create_gallery_session_only(name, path, None, None, true)?;
+        self.link_and_activate_gallery(collection_id, gallery.id)?;
+        Ok(gallery)
+    }
+
+    pub(crate) fn link_oaa_artwork_to_gallery(
+        &self,
+        gallery_id: i64,
+        artwork_id: i64,
+    ) -> Result<()> {
+        self.link_artwork_to_gallery_session_only(gallery_id, artwork_id)?;
+        self.set_setting("active_gallery_id", &gallery_id.to_string())
     }
 
     pub(crate) fn import_oaa_gallery_links(
@@ -49,7 +65,7 @@ impl Catalog {
     ) -> Result<()> {
         self.save_oaa_links("gallery", id, links)?;
         self.lock()?.execute("UPDATE gallery SET caf_gallery_room_id=?2,snikt_gallery_id=?3,raremarq_gallery_id=?4,snikt_gallery_inherits_collection=0 WHERE id=?1", params![id, provider_id(links,"com.comicartfans"),provider_id(links,"com.snikt"),provider_id(links,"com.raremarq")])?;
-        self.rewrite_gallery_manifest(id)
+        Ok(())
     }
 
     pub(crate) fn save_oaa_links(
@@ -85,9 +101,21 @@ impl Catalog {
         &self,
         kind: &str,
         id: i64,
+        links: Vec<ExternalLinkManifest>,
+    ) -> Result<Vec<ExternalLinkManifest>> {
+        let conn = self.lock()?;
+        Self::retained_oaa_links_locked(&conn, kind, id, links)
+    }
+
+    pub(super) fn retained_oaa_links_locked(
+        conn: &Connection,
+        kind: &str,
+        id: i64,
         mut links: Vec<ExternalLinkManifest>,
     ) -> Result<Vec<ExternalLinkManifest>> {
-        for (_, block) in self.oaa_extension_blocks(&format!("{kind}_external_links"), id)? {
+        for (_, block) in
+            Self::oaa_extension_blocks_locked(conn, &format!("{kind}_external_links"), id)?
+        {
             if let Some(saved) = block.get("links") {
                 let mut known = BTreeSet::new();
                 for link in serde_json::from_value::<Vec<ExternalLinkManifest>>(saved.clone())? {
@@ -134,7 +162,17 @@ impl Catalog {
         id: i64,
         file: &mut crate::manifest::ArtworkFileManifest,
     ) -> Result<()> {
-        for (_, block) in self.oaa_extension_blocks(&format!("{kind}_oaa"), id)? {
+        let conn = self.lock()?;
+        Self::restore_oaa_file_locked(&conn, kind, id, file)
+    }
+
+    pub(super) fn restore_oaa_file_locked(
+        conn: &Connection,
+        kind: &str,
+        id: i64,
+        file: &mut crate::manifest::ArtworkFileManifest,
+    ) -> Result<()> {
+        for (_, block) in Self::oaa_extension_blocks_locked(conn, &format!("{kind}_oaa"), id)? {
             if let Some(saved) = block.get("file") {
                 let saved: crate::manifest::ArtworkFileManifest =
                     serde_json::from_value(saved.clone())?;

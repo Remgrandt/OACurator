@@ -1,8 +1,9 @@
 use crate::catalog::{
-    ArtworkDetail, ArtworkSummary, AssetKind, Catalog, CollectionSummary, DerivedAssetInsert,
-    FileAsset, FileAssetKnownMetadataInsert, FileAssetMetadata, GallerySummary,
+    ArtworkDetail, ArtworkSummary, Catalog, CollectionSummary, DerivedAssetInsert, FileAsset,
+    FileAssetKnownMetadataInsert, FileAssetMetadata, GallerySummary, ManifestProjector,
 };
 use crate::export_policy::ExportPolicy;
+use crate::manifest::{staged_manifest_bytes, write_new_json_manifest, StagedJsonManifest};
 use crate::oaa_validation::ensure_oaa_archive_valid;
 pub use crate::oaa_validation::OAA_MEDIA_TYPE;
 use crate::path_safety::is_safe_archive_path_component;
@@ -309,13 +310,54 @@ where
             .target_collection_id
             .expect("existing collection import"),
     )?;
+    let mut output = ExistingCollectionImportOutput::default();
+    let result = import_into_existing_collection(
+        catalog,
+        &mut zip,
+        &collection_manifest,
+        &collection,
+        &mut output,
+        &mut progress,
+    );
+    match result {
+        Ok(report) => Ok(report),
+        Err(error) => match output.rollback() {
+            Ok(()) => Err(error),
+            Err(rollback) => Err(AppError::Message(format!(
+                "OAA import failed: {error}. Could not fully restore the destination: {rollback}"
+            ))),
+        },
+    }
+}
+
+fn import_into_existing_collection<F>(
+    catalog: &Catalog,
+    zip: &mut ZipArchive<fs::File>,
+    collection_manifest: &OaaCollectionManifest,
+    collection: &CollectionSummary,
+    output: &mut ExistingCollectionImportOutput,
+    progress: &mut F,
+) -> Result<OaaImportReport>
+where
+    F: FnMut(OaaImportProgress),
+{
     let collection_folder = collection
         .manifest_path
         .parent()
-        .ok_or_else(|| AppError::Message("Collection manifest has no parent folder".into()))?
-        .to_path_buf();
-    reject_filesystem_redirections(&collection_folder)?;
+        .ok_or_else(|| AppError::Message("Collection manifest has no parent folder".into()))?;
+    reject_filesystem_redirections(&collection.manifest_path)?;
+    let original_manifest = fs::read(&collection.manifest_path)?;
     let batch_transaction = catalog.begin_batch_transaction()?;
+    let gallery_parent = collection_folder.join("galleries");
+    let artwork_parent = collection_folder.join("artworks");
+    if !collection_manifest.galleries.is_empty() {
+        output.ensure_parent_directory(&gallery_parent)?;
+    }
+    if !collection_manifest.artworks.is_empty() {
+        output.ensure_parent_directory(&artwork_parent)?;
+    }
+    let artwork_total = collection_manifest.artworks.len();
+    let gallery_total = collection_manifest.galleries.len();
     save_extension_blocks(
         catalog,
         "collection",
@@ -335,7 +377,7 @@ where
     for reference in &collection_manifest.galleries {
         validate_archive_path(&reference.path, "collection gallery reference path")?;
         let gallery_manifest: OaaGalleryManifest =
-            read_zip_json(&mut zip, &reference.path, "gallery manifest")?;
+            read_zip_json(zip, &reference.path, "gallery manifest")?;
         validate_schema(&gallery_manifest.schema_version, &reference.path)?;
         validate_manifest_value(&serde_json::to_value(&gallery_manifest)?, &reference.path)?;
         if gallery_manifest.id != reference.id {
@@ -345,11 +387,11 @@ where
             )));
         }
 
-        let gallery_folder =
-            unique_child_folder(&collection_folder.join("galleries"), &gallery_manifest.name)?;
+        let gallery_folder = unique_child_folder(&gallery_parent, &gallery_manifest.name)?;
         let gallery_path = gallery_folder.join(".oagallery");
-        let gallery = catalog.create_gallery(&gallery_manifest.name, &gallery_path)?;
-        catalog.link_gallery_to_collection(collection.id, gallery.id)?;
+        output.directories.push(gallery_folder);
+        let gallery =
+            catalog.create_oaa_gallery(collection.id, &gallery_manifest.name, &gallery_path)?;
         save_extension_blocks(catalog, "gallery", gallery.id, &gallery_manifest.extensions)?;
         catalog.import_oaa_gallery_links(
             gallery.id,
@@ -396,7 +438,7 @@ where
     for reference in &collection_manifest.artworks {
         validate_archive_path(&reference.path, "collection artwork reference path")?;
         let artwork_manifest: OaaArtworkManifest =
-            read_zip_json(&mut zip, &reference.path, "artwork manifest")?;
+            read_zip_json(zip, &reference.path, "artwork manifest")?;
         validate_schema(&artwork_manifest.schema_version, &reference.path)?;
         validate_manifest_value(&serde_json::to_value(&artwork_manifest)?, &reference.path)?;
         if artwork_manifest.id != reference.id {
@@ -411,11 +453,18 @@ where
             .get(&artwork_manifest.id)
             .cloned()
             .unwrap_or_default();
-        let artwork_id = catalog
-            .create_oaa_artwork(collection.id, &artwork_manifest.title)?
-            .id;
+        let artwork = catalog.create_oaa_artwork(collection.id, &artwork_manifest.title)?;
+        let artwork_id = artwork.id;
+        let artwork_folder = artwork
+            .manifest_path
+            .as_deref()
+            .and_then(Path::parent)
+            .ok_or_else(|| AppError::Message("Imported Artwork has no manifest folder".into()))?;
+        reject_filesystem_redirections(artwork_folder)?;
+        fs::create_dir(artwork_folder)?;
+        output.directories.push(artwork_folder.to_path_buf());
         for gallery_id in &member_galleries {
-            catalog.link_artwork_to_gallery(*gallery_id, artwork_id)?;
+            catalog.link_oaa_artwork_to_gallery(*gallery_id, artwork_id)?;
         }
         let mut source_file_ids_by_oaa_file_id: HashMap<String, i64> = HashMap::new();
         save_artwork_metadata(catalog, artwork_id, &artwork_manifest)?;
@@ -438,9 +487,6 @@ where
         }
 
         let artwork_archive_dir = parent_archive_dir(&reference.path)?;
-        let artwork_folder = catalog.artwork_asset_folder(artwork_id)?;
-        reject_filesystem_redirections(&artwork_folder)?;
-        fs::create_dir_all(&artwork_folder)?;
         for file in &artwork_manifest.files {
             validate_archive_path(&file.relative_path, "artwork file relative path")?;
             let zip_path = join_archive_path(&artwork_archive_dir, &file.relative_path)?;
@@ -453,8 +499,8 @@ where
                         .and_then(|name| name.to_str())
                 })
                 .unwrap_or("file");
-            let destination = unique_child_file(&artwork_folder, file_name)?;
-            extract_zip_file(&mut zip, &zip_path, &destination)?;
+            let destination = unique_child_file(artwork_folder, file_name)?;
+            extract_zip_file(zip, &zip_path, &destination, output)?;
 
             let derivative_type = app_extension_string(&file.extensions, "derivative_type");
             if file.file_kind == "derivative"
@@ -470,7 +516,7 @@ where
                     .and_then(|source_file_id| source_file_ids_by_oaa_file_id.get(source_file_id))
                     .copied();
                 let image_role = manifest_image_role(file.image_role.as_deref(), &file.extensions);
-                let derivative = catalog.add_derived_asset(
+                let derivative = catalog.add_derived_asset_session_only(
                     artwork_id,
                     DerivedAssetInsert {
                         source_file_asset_id,
@@ -498,7 +544,7 @@ where
                     artwork_id,
                     FileAssetKnownMetadataInsert {
                         original_path: &destination,
-                        root: &artwork_folder,
+                        root: artwork_folder,
                         path: &destination,
                         is_primary: file.is_primary.unwrap_or(false),
                         source_kind: app_extension_string(&file.extensions, "source_kind")
@@ -513,7 +559,10 @@ where
                     },
                 )?;
                 if let Some(image_role) = image_role {
-                    catalog.update_image_role(AssetKind::File, file_asset_id, Some(image_role))?;
+                    catalog.update_file_asset_image_role_session_only(
+                        file_asset_id,
+                        Some(image_role),
+                    )?;
                 }
                 for link in &file.external_links {
                     let extensions_value = if link.extensions.is_empty() {
@@ -539,7 +588,9 @@ where
             }
             files_imported += 1;
         }
-        catalog.ensure_artwork_manifest(artwork_id)?;
+        let (path, manifest) =
+            ManifestProjector::new(catalog).artwork_manifest_for_write(artwork_id)?;
+        output.write_new_manifest(path, &manifest)?;
         artworks_imported += 1;
         progress(OaaImportProgress {
             phase: "artwork".to_string(),
@@ -558,7 +609,12 @@ where
         });
     }
 
-    catalog.finish_oaa_import(collection.id)?;
+    for gallery_id in gallery_id_by_oaa_id.into_values() {
+        let (path, manifest) = catalog.gallery_manifest_for_write(gallery_id)?;
+        output.write_new_manifest(path, &manifest)?;
+    }
+    let (path, manifest) = catalog.collection_manifest_for_write(collection.id)?;
+    output.publish_collection(path, &original_manifest, &manifest)?;
     batch_transaction.commit()?;
     progress(OaaImportProgress {
         phase: "complete".to_string(),
@@ -584,6 +640,101 @@ where
         files_imported,
         messages: vec!["Imported as separate artwork records. Unknown optional fields and reference/credit extensions may not survive later edits; keep the source archive.".into()],
     })
+}
+
+#[derive(Default)]
+struct ExistingCollectionImportOutput {
+    files: Vec<PathBuf>,
+    directories: Vec<PathBuf>,
+    published_collection: Option<PublishedImportCollection>,
+}
+
+struct PublishedImportCollection {
+    path: PathBuf,
+    contents: Vec<u8>,
+    backup: StagedJsonManifest,
+}
+
+impl ExistingCollectionImportOutput {
+    fn ensure_parent_directory(&mut self, path: &Path) -> Result<()> {
+        reject_filesystem_redirections(path)?;
+        match fs::create_dir(path) {
+            Ok(()) => self.directories.push(path.to_path_buf()),
+            Err(error) if error.kind() == io::ErrorKind::AlreadyExists && path.is_dir() => {}
+            Err(error) => return Err(error.into()),
+        }
+        Ok(())
+    }
+
+    fn write_new_manifest(&mut self, path: PathBuf, manifest: &impl Serialize) -> Result<()> {
+        reject_filesystem_redirections(&path)?;
+        write_new_json_manifest(&path, manifest)?;
+        self.files.push(path);
+        Ok(())
+    }
+
+    fn publish_collection(
+        &mut self,
+        path: PathBuf,
+        original: &[u8],
+        manifest: &crate::manifest::CollectionManifest,
+    ) -> Result<()> {
+        reject_filesystem_redirections(&path)?;
+        let contents = format!("{}\n", serde_json::to_string_pretty(manifest)?).into_bytes();
+        let replacement = staged_manifest_bytes(&path, &contents)?;
+        // Stage the old bytes before replacing the Collection in case SQLite cannot commit.
+        let backup = staged_manifest_bytes(&path, original)?;
+        if fs::read(&path)? != original {
+            return Err(AppError::Message(
+                "The destination Collection manifest changed during import".into(),
+            ));
+        }
+        replacement.persist(true)?;
+        self.published_collection = Some(PublishedImportCollection {
+            path,
+            contents,
+            backup,
+        });
+        Ok(())
+    }
+
+    fn rollback(self) -> Result<()> {
+        if let Some(published) = self.published_collection {
+            reject_filesystem_redirections(&published.path)?;
+            if fs::read(&published.path)? != published.contents {
+                return Err(AppError::Message(
+                    "The destination Collection manifest changed after publication".into(),
+                ));
+            }
+            // Leave imported files in place if the Collection still refers to them.
+            published.backup.persist(true)?;
+        }
+
+        let mut errors = Vec::new();
+        for (paths, directory) in [(self.files, false), (self.directories, true)] {
+            for path in paths.into_iter().rev() {
+                let result = reject_filesystem_redirections(&path).and_then(|()| {
+                    let result = if directory {
+                        fs::remove_dir(&path)
+                    } else {
+                        fs::remove_file(&path)
+                    };
+                    match result {
+                        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(()),
+                        result => result.map_err(AppError::from),
+                    }
+                });
+                if let Err(error) = result {
+                    errors.push(format!("{}: {error}", path.display()));
+                }
+            }
+        }
+        if errors.is_empty() {
+            Ok(())
+        } else {
+            Err(AppError::Message(errors.join("; ")))
+        }
+    }
 }
 
 fn import_oaa_archive_as_new_collection<F>(
@@ -1890,6 +2041,7 @@ fn extract_zip_file(
     zip: &mut ZipArchive<fs::File>,
     zip_path: &str,
     destination: &Path,
+    import_output: &mut ExistingCollectionImportOutput,
 ) -> Result<()> {
     let mut source = zip.by_name(zip_path)?;
     reject_filesystem_redirections(destination)?;
@@ -1901,6 +2053,7 @@ fn extract_zip_file(
         .write(true)
         .create_new(true)
         .open(destination)?;
+    import_output.files.push(destination.to_path_buf());
     let limit = crate::oaa_validation::OaaValidationLimits::default().max_entry_size;
     if std::io::copy(&mut source.by_ref().take(limit + 1), &mut output)? > limit {
         return Err(AppError::Message(

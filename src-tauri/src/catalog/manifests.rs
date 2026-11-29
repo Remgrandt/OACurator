@@ -4,9 +4,9 @@ use super::{
 };
 use crate::manifest::{read_json_manifest, write_json_manifest, write_new_json_manifest};
 use chrono::Utc;
-use rusqlite::{params, OptionalExtension};
+use rusqlite::{params, Connection, OptionalExtension};
 use serde::{Deserialize, Serialize};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 const ARTWORK_PROJECTION_KIND: &str = "artwork";
 
@@ -54,27 +54,23 @@ impl<'a> ManifestProjector<'a> {
         preserve_manifest_only: bool,
         overwrite: Option<bool>,
     ) -> Result<()> {
-        let (manifest_path, mut manifest) = self.artwork_manifest_for_write(artwork_id)?;
+        let conn = self.catalog.lock()?;
+        let (manifest_path, mut manifest) =
+            self.artwork_manifest_for_write_locked(&conn, artwork_id)?;
         if preserve_manifest_only {
             if let Ok(existing) = read_json_manifest::<ArtworkManifest>(&manifest_path) {
                 merge_manifest_only_entries(&mut manifest, existing);
             }
         }
 
-        let write_result = if overwrite.unwrap_or_else(|| manifest_path.exists()) {
-            write_json_manifest(&manifest_path, &manifest)
-        } else {
-            write_new_json_manifest(&manifest_path, &manifest)
-        };
-        match write_result {
+        match write_artwork_manifest(&manifest_path, &manifest, overwrite) {
             Ok(()) => {
-                self.catalog
-                    .clear_manifest_projection_dirty(ARTWORK_PROJECTION_KIND, artwork_id)?;
-                Ok(())
+                Catalog::clear_manifest_projection_dirty(&conn, ARTWORK_PROJECTION_KIND, artwork_id)
             }
             Err(error) => {
                 let message = error.to_string();
-                let _ = self.catalog.mark_manifest_projection_dirty(
+                let _ = Catalog::mark_manifest_projection_dirty(
+                    &conn,
                     ARTWORK_PROJECTION_KIND,
                     artwork_id,
                     &manifest_path,
@@ -85,12 +81,31 @@ impl<'a> ManifestProjector<'a> {
         }
     }
 
+    pub(super) fn write_metadata_locked(&self, conn: &Connection, artwork_id: i64) -> Result<()> {
+        let (path, manifest) = self.artwork_manifest_for_write_locked(conn, artwork_id)?;
+        // The savepoint restores the previous diagnostic if the file write fails.
+        Catalog::clear_manifest_projection_dirty(conn, ARTWORK_PROJECTION_KIND, artwork_id)?;
+        write_artwork_manifest(&path, &manifest, None)
+    }
+
     pub(crate) fn artwork_manifest_for_write(
         &self,
         artwork_id: i64,
     ) -> Result<(PathBuf, ArtworkManifest)> {
-        let detail = self.catalog.artwork_detail(artwork_id)?;
-        let Some(manifest_path) = self.catalog.artwork_manifest_path(artwork_id)? else {
+        let conn = self.catalog.lock()?;
+        self.artwork_manifest_for_write_locked(&conn, artwork_id)
+    }
+
+    fn artwork_manifest_for_write_locked(
+        &self,
+        conn: &Connection,
+        artwork_id: i64,
+    ) -> Result<(PathBuf, ArtworkManifest)> {
+        let (detail, _) = self.catalog.artwork_detail_locked(conn, artwork_id)?;
+        let Some(manifest_path) = self
+            .catalog
+            .artwork_manifest_path_locked(conn, artwork_id)?
+        else {
             return Err(AppError::Message(format!(
                 "Artwork {} does not have an .oaartwork manifest path",
                 detail.canonical_id
@@ -101,23 +116,24 @@ impl<'a> ManifestProjector<'a> {
             .unwrap_or(&manifest_path)
             .to_path_buf();
         let mut manifest = artwork_manifest_from_detail(&detail, &asset_folder);
-        manifest.external_links =
-            self.catalog
-                .retained_oaa_links("artwork", artwork_id, manifest.external_links)?;
-        for (key, value) in self.catalog.oaa_extension_blocks("artwork", artwork_id)? {
+        manifest.external_links = Catalog::retained_oaa_links_locked(
+            conn,
+            "artwork",
+            artwork_id,
+            manifest.external_links,
+        )?;
+        for (key, value) in Catalog::oaa_extension_blocks_locked(conn, "artwork", artwork_id)? {
             manifest.extensions.entry(key).or_insert(value);
         }
         if let Some(public) = &mut manifest.public_metadata {
-            for (key, value) in self
-                .catalog
-                .oaa_extension_blocks("artwork_public_metadata", artwork_id)?
+            for (key, value) in
+                Catalog::oaa_extension_blocks_locked(conn, "artwork_public_metadata", artwork_id)?
             {
                 public.extensions.insert(key, value);
             }
         }
-        let private_extensions = self
-            .catalog
-            .oaa_extension_blocks("artwork_private_metadata", artwork_id)?;
+        let private_extensions =
+            Catalog::oaa_extension_blocks_locked(conn, "artwork_private_metadata", artwork_id)?;
         if !private_extensions.is_empty() {
             let private = manifest.private_metadata.get_or_insert_with(|| {
                 crate::manifest::ArtworkPrivateMetadata {
@@ -134,7 +150,8 @@ impl<'a> ManifestProjector<'a> {
         for file in &mut manifest.files {
             if let Some((prefix, id)) = file.id.split_once('-') {
                 if let Ok(id) = id.parse() {
-                    self.catalog.restore_oaa_file(
+                    Catalog::restore_oaa_file_locked(
+                        conn,
                         if prefix == "derived" {
                             "derived_asset"
                         } else {
@@ -147,6 +164,18 @@ impl<'a> ManifestProjector<'a> {
             }
         }
         Ok((manifest_path, manifest))
+    }
+}
+
+fn write_artwork_manifest(
+    path: &Path,
+    manifest: &ArtworkManifest,
+    overwrite: Option<bool>,
+) -> Result<()> {
+    if overwrite.unwrap_or_else(|| path.exists()) {
+        write_json_manifest(path, manifest)
+    } else {
+        write_new_json_manifest(path, manifest)
     }
 }
 
@@ -199,15 +228,14 @@ impl<'a> ManifestRepairService<'a> {
 }
 
 impl Catalog {
-    pub(crate) fn mark_manifest_projection_dirty(
-        &self,
+    fn mark_manifest_projection_dirty(
+        conn: &Connection,
         owner_kind: &str,
         owner_id: i64,
         manifest_path: &std::path::Path,
         error: &str,
     ) -> Result<()> {
         let now = Utc::now().to_rfc3339();
-        let conn = self.lock()?;
         let owner_stable_id = match owner_kind {
             ARTWORK_PROJECTION_KIND => conn
                 .query_row(
@@ -240,12 +268,11 @@ impl Catalog {
         Ok(())
     }
 
-    pub(crate) fn clear_manifest_projection_dirty(
-        &self,
+    fn clear_manifest_projection_dirty(
+        conn: &Connection,
         owner_kind: &str,
         owner_id: i64,
     ) -> Result<()> {
-        let conn = self.lock()?;
         let manifest_path = match owner_kind {
             ARTWORK_PROJECTION_KIND => conn
                 .query_row(
