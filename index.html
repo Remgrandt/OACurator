@@ -24,8 +24,8 @@
       #root {
         min-height: 100%;
         margin: 0;
-        background: #282a36;
-        color: #f8f8f2;
+        background: var(--background, #282a36);
+        color: var(--text, #f8f8f2);
       }
 
       body {
@@ -37,8 +37,8 @@
         min-height: 100vh;
         display: grid;
         place-items: center;
-        background: #282a36;
-        color: #f8f8f2;
+        background: var(--background, #282a36);
+        color: var(--text, #f8f8f2);
         font-family:
           Inter,
           ui-sans-serif,
@@ -53,7 +53,7 @@
         display: grid;
         gap: 12px;
         justify-items: center;
-        color: #6272a4;
+        color: var(--muted, #6272a4);
       }
 
       .startup-card img {
@@ -62,7 +62,7 @@
       }
 
       .startup-title {
-        color: #f8f8f2;
+        color: var(--text, #f8f8f2);
         font-weight: 700;
         letter-spacing: 0;
       }

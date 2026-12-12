@@ -8,7 +8,10 @@
   --text: #f8f8f2;
   --muted: #6272a4;
   --accent: #815cd6;
+  --accent-foreground: #ffffff;
   --accent-strong: #ff79c6;
+  --separator-border: color-mix(in srgb, var(--border) 35%, transparent);
+  --focus-border: var(--accent);
   --success: #089108;
   --warning: #a39514;
   --danger: #de5735;
@@ -48,6 +51,7 @@
   --text: #1f1f1f;
   --muted: #6c664b;
   --accent: #815cd6;
+  --accent-foreground: #ffffff;
   --accent-strong: #a3144d;
   --success: #089108;
   --warning: #a39514;
@@ -1030,7 +1034,7 @@ p {
 }
 
 .demo-attach-overlay {
-  background: rgba(25, 26, 36, 0.94);
+  background: var(--surface);
   border: 1px solid var(--accent);
   bottom: 72px;
   box-shadow: 0 16px 36px rgba(0, 0, 0, 0.38);
@@ -1071,13 +1075,13 @@ p {
 }
 
 .demo-attach-mode {
-  color: var(--accent-2);
+  color: var(--accent-strong);
   font-size: 0.8rem;
   font-weight: 700;
 }
 
 .demo-select-overlay {
-  background: rgba(25, 26, 36, 0.98);
+  background: var(--surface);
   border: 1px solid var(--accent);
   box-shadow: 0 14px 32px rgba(0, 0, 0, 0.42);
   color: var(--text);
@@ -1090,7 +1094,7 @@ p {
 }
 
 .demo-select-heading {
-  background: rgba(139, 233, 253, 0.12);
+  background: color-mix(in srgb, var(--syntax-cyan) 12%, transparent);
   border-bottom: 1px solid var(--border);
   color: var(--muted);
   font-size: 0.74rem;
@@ -1116,7 +1120,7 @@ p {
 
 .demo-select-option.selected {
   background: var(--accent);
-  color: #191a24;
+  color: var(--accent-foreground);
   font-weight: 700;
 }
 
